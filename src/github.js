@@ -14,6 +14,36 @@ function parseJson(stdout) {
   return JSON.parse(s);
 }
 
+// Search endpoints (`search/issues`) default to **per_page=30**: without an
+// explicit page size, any perimeter with more open PRs than that silently loses
+// the surplus at every poll. The consequence is not just a missing row —
+// `reconcile` PRUNES the `hidden` keys absent from the current entries
+// (ARCHITECTURE §10), so a hidden PR that falls outside the window loses its
+// signature and **comes back visible**. As the search is ordered by relevance,
+// which PRs fall outside shifts between polls → hidden PRs resurfacing « now and
+// then ». We therefore page explicitly: `gh api --paginate` is unusable here
+// (a search response is an OBJECT, so it would emit one concatenated JSON object
+// per page and `parseJson` would throw). The search API itself never returns
+// more than 1000 results, which bounds the loop.
+const SEARCH_PER_PAGE = 100;
+const SEARCH_MAX_PAGES = 10; // 10 × 100 = the 1000-result cap of the search API
+
+async function searchIssues(runner, query) {
+  const items = [];
+  for (let page = 1; page <= SEARCH_MAX_PAGES; page += 1) {
+    const out = parseJson(await runner([
+      'api', '-X', 'GET', 'search/issues',
+      '-f', `q=${query}`,
+      '-f', `per_page=${SEARCH_PER_PAGE}`,
+      '-f', `page=${page}`,
+    ]));
+    const batch = out?.items ?? [];
+    items.push(...batch);
+    if (batch.length < SEARCH_PER_PAGE) break; // page not full ⇒ last one
+  }
+  return items;
+}
+
 // PR fields fetched all at once via GraphQL (cf. getPullDetailsBatch).
 const PR_FRAGMENT = `fragment pr on PullRequest {
   number title author { login } createdAt updatedAt additions deletions isDraft state headRefName
@@ -135,12 +165,10 @@ export function makeGh(runner = defaultRunner) {
       return results.flat();
     },
     async searchReviewRequested(qualifier = '') {
-      const out = parseJson(await runner(['api', '-X', 'GET', 'search/issues', '-f', `q=is:open is:pr review-requested:@me${qualifier}`]));
-      return out?.items ?? [];
+      return searchIssues(runner, `is:open is:pr review-requested:@me${qualifier}`);
     },
     async searchAuthored(qualifier = '') {
-      const out = parseJson(await runner(['api', '-X', 'GET', 'search/issues', '-f', `q=is:open is:pr author:@me${qualifier}`]));
-      return out?.items ?? [];
+      return searchIssues(runner, `is:open is:pr author:@me${qualifier}`);
     },
     async currentRepo() {
       try {

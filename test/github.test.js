@@ -190,3 +190,71 @@ test('setRepoSubscription watches the repo (PUT subscription), best-effort', asy
   // failure (network, 404…) → null, never throws
   assert.equal(await makeGh(fakeRunner([])).setRepoSubscription('o/r'), null);
 });
+
+// --- Search pagination (regression: hidden PRs resurfacing) -----------------
+// GitHub's search/issues defaults to per_page=30. Without an explicit page size,
+// a perimeter with more open PRs than that silently loses the surplus at every
+// poll: those PRs are absent from `entries`, so `reconcile` PRUNES their key
+// from hidden-v1.json (ARCHITECTURE §10) and they come back visible on the next
+// poll that does return them. Real case: 37 review requests on an org → 30
+// collected, 7 dropped, and which 7 shifts between polls (best-match order).
+// `gh api --paginate` is NOT usable here: search endpoints return an OBJECT, so
+// it emits one concatenated JSON object per page and JSON.parse throws.
+
+// Runner returning a DIFFERENT payload per call (the shared fakeRunner replays
+// the same stub, which cannot express pagination).
+function pagingRunner(pages) {
+  const calls = [];
+  const run = async (args) => {
+    calls.push(args);
+    const out = pages[calls.length - 1];
+    if (out === undefined) throw new Error('unexpected extra call: ' + args.join(' '));
+    return JSON.stringify(out);
+  };
+  run.calls = calls;
+  return run;
+}
+
+const page = (n, from = 0) => ({ items: Array.from({ length: n }, (_, i) => ({ number: from + i + 1 })) });
+
+test('searchReviewRequested asks for per_page=100 (not GitHub default 30)', async () => {
+  const runner = pagingRunner([page(3)]);
+  const gh = makeGh(runner);
+  await gh.searchReviewRequested(' org:mapado');
+  const q = runner.calls[0].join(' ');
+  assert.ok(q.includes('per_page=100'), 'explicit page size, otherwise 30 results max');
+  assert.ok(q.includes('review-requested:@me'));
+  assert.ok(q.includes('org:mapado'));
+});
+
+test('searchReviewRequested follows the pages until a short one', async () => {
+  const runner = pagingRunner([page(100), page(100, 100), page(20, 200)]);
+  const gh = makeGh(runner);
+  const out = await gh.searchReviewRequested();
+  assert.equal(out.length, 220, 'every page is concatenated');
+  assert.equal(runner.calls.length, 3, 'stops as soon as a page is not full');
+  assert.deepEqual([out[0].number, out.at(-1).number], [1, 220]);
+  assert.ok(runner.calls[1].join(' ').includes('page=2'));
+});
+
+test('searchAuthored paginates the same way', async () => {
+  const runner = pagingRunner([page(100), page(5, 100)]);
+  const gh = makeGh(runner);
+  const out = await gh.searchAuthored();
+  assert.equal(out.length, 105);
+  assert.ok(runner.calls[0].join(' ').includes('author:@me'));
+});
+
+test('search stops at GitHub 1000-result cap (no infinite loop on full pages)', async () => {
+  // Every page full: only the cap can stop the loop.
+  const runner = pagingRunner(Array.from({ length: 20 }, (_, i) => page(100, i * 100)));
+  const gh = makeGh(runner);
+  const out = await gh.searchReviewRequested();
+  assert.equal(runner.calls.length, 10, '1000 / 100 = 10 pages max');
+  assert.equal(out.length, 1000);
+});
+
+test('search tolerates an empty/unparseable response (no crash, no loop)', async () => {
+  const gh = makeGh(async () => '');
+  assert.deepEqual(await gh.searchAuthored(), []);
+});

@@ -314,6 +314,18 @@ sequenceDiagram
    **before** these calls. Spinner (`src/spinner.js`, stderr, no-op outside TTY) during the wait. See
    trap §11 for the cost in **steady state** (inspection cache) — this §8 describes the **cold run**.
 
+   ⚠️ **The two searches MUST be paginated (`searchIssues`, github.js).** `search/issues` defaults to
+   **per_page=30**: without an explicit page size, a perimeter with more open PRs than that silently
+   drops the surplus at **every** poll. The damage is not a missing row, it is the **hiding**: a PR
+   absent from `entries` sees its key **pruned** from `hidden-v1.json` by `reconcile` (§10), so it
+   loses its signature and **comes back visible** on the next poll that does return it. The search
+   being ordered by *relevance*, which PRs fall outside the window shifts between polls → hidden PRs
+   resurfacing « now and then » (real case: 37 review requests on an org → 30 collected, 7 dropped).
+   We page **explicitly** (`per_page=100`, `page=N`, stop on the first non-full page, cap of
+   `SEARCH_MAX_PAGES=10` = the 1000-result ceiling of the search API): `gh api --paginate` is
+   **unusable** here — a search response is an *object*, so `--paginate` emits one concatenated JSON
+   object per page and `parseJson` throws (unlike `/notifications`, an *array*, which paginates fine).
+
    The CI comes from the `statusCheckRollup.state` of the last commit (a single aggregated state on GitHub's side →
    `ciFromState`), and the approvals from `latestReviews`/`latestOpinionatedReviews` (→
    `countApprovals`), not from a REST array of checks. We ALSO fetch, **in the same request**
@@ -330,7 +342,11 @@ sequenceDiagram
     ambiguity). We store a snapshot of the
     **trigger event URLs** (`signatureOf`, `review_request` excluded because absent from
     `TRIGGER_FOR`) at the moment of hiding; `reconcile` un-hides as soon as a new URL appears and
-    prunes the keys absent from the current entries. ⚠️ `reconcile` receives **mine + others**:
+    prunes the keys absent from the current entries. ⚠️ **This pruning is destructive and is only as
+    reliable as the COMPLETENESS of the collection**: any PR missing from a poll loses its signature
+    for good and comes back visible — that is exactly how the un-paginated searches used to un-hide
+    PRs (cf. §8). Any change that can shrink `entries` (page size, scope, filter) must be weighed
+    against this. ⚠️ `reconcile` receives **mine + others**:
     pruning against `others` alone would erase the hiding of my PRs at the next poll. Intended
     consequence: a review requested
     (empty signature) stays hidden until a real interaction (reply/mention/comment) — a
